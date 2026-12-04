@@ -6297,6 +6297,11 @@ RAM_CODE static void cliStatus(const char *cmdName, char *cmdline)
             if (gyro.gyroSensor[pos].gyroDev.gyroModeSPI == GYRO_EXTI_INT_DMA) {
                 cliPrintf(" dma");
             }
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+            if (gyro.gyroSensor[pos].gyroDev.lsm6dsk320xOisChain) {
+                cliPrintf(" ois");
+            }
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
             if (spiGetExtDeviceCount(&gyro.gyroSensor[pos].gyroDev.dev) > 1) {
                 cliPrintf(" shared");
             }

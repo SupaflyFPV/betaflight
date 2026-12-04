@@ -13,6 +13,7 @@
  */
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -20,6 +21,7 @@ extern "C" {
 #include "platform.h"
 #include "target.h"
 #include "drivers/accgyro/accgyro_spi_lsm6dsv16x.h"
+#include "drivers/bus_spi.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
 #include "pg/pg.h"
@@ -43,9 +45,22 @@ constexpr uint8_t CTRL6 = 0x15;
 constexpr uint8_t CTRL7 = 0x16;
 constexpr uint8_t CTRL8 = 0x17;
 constexpr uint8_t CTRL9 = 0x18;
+constexpr uint8_t STATUS_REG = 0x1e;
+constexpr uint8_t STATUS_REG_GDA = 0x02;
 constexpr uint8_t OUTX_L_G = 0x22;
 constexpr uint8_t OUTX_L_A = 0x28;
+constexpr uint8_t UI_OUTX_L_G_OIS = 0x2e;
 constexpr uint8_t HAODR_CFG = 0x62;
+
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+constexpr uint8_t FUNC_CFG_ACCESS = 0x01;
+constexpr uint8_t UI_CTRL1_OIS = 0x70;
+constexpr uint8_t UI_CTRL2_OIS = 0x71;
+constexpr uint8_t UI_CTRL3_OIS = 0x72;
+constexpr bool OIS_BUILD = true;
+#else
+constexpr bool OIS_BUILD = false;
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
 
 enum class Variant { Dsv16x, Dsv32x, Dsk320x };
 
@@ -135,6 +150,34 @@ bool resetStuck;
 bool resetPending;
 bool useDma;
 bool disconnected;
+// Sensor clock for the native-rate measurement: data-ready samples arrive at
+// sensorOdrHz while sensorRunning; STATUS_REG polls and output reads take time.
+double simNs;
+double sensorOdrHz;
+bool sensorRunning;
+long clearedSample;
+int delayedClearAt; // this clearing read takes 200 us (-1: none)
+int stalledStatusAt; // this STATUS_REG poll takes 1500 us (-1: none)
+unsigned clearReads;
+// Gyro words follow the accelerometer words (LSM6DSK320X OIS chain).
+bool oisLayout;
+
+long latestSample()
+{
+    return sensorRunning ? static_cast<long>(std::floor(simNs * sensorOdrHz / 1e9)) : clearedSample;
+}
+
+#ifdef USE_DMA
+// Places a logical sample (gyro words, then accelerometer words) in the order
+// the device returns it for a read that starts at the command register.
+void fillSensorWords(uint8_t command, uint8_t *data, const std::array<int16_t, 6>& sample)
+{
+    EXPECT_EQ((oisLayout ? OUTX_L_A : OUTX_L_G) | 0x80, command);
+    const unsigned gyroOffset = (command & 0x7f) == OUTX_L_A ? 3 : 0;
+    memcpy(data + gyroOffset * sizeof(int16_t), sample.data(), 3 * sizeof(int16_t));
+    memcpy(data + (3 - gyroOffset) * sizeof(int16_t), sample.data() + 3, 3 * sizeof(int16_t));
+}
+#endif // USE_DMA
 
 size_t findWrite(uint8_t reg, uint8_t value, size_t start = 0)
 {
@@ -167,6 +210,14 @@ protected:
         resetStuck = false;
         resetPending = disconnected = false;
         useDma = true;
+        simNs = 0;
+        sensorOdrHz = 7475.0;
+        sensorRunning = true;
+        clearedSample = -1;
+        delayedClearAt = -1;
+        stalledStatusAt = -1;
+        clearReads = 0;
+        oisLayout = ois();
         gyro = {};
         acc = {};
         memset(txBuffer, 0, sizeof(txBuffer));
@@ -182,12 +233,18 @@ protected:
         registers[CTRL1] = 0x19;
         registers[CTRL2] = 0x1c;
         gyroConfigMutable()->gyro_hardware_lpf = GYRO_HARDWARE_LPF_NORMAL;
+        gyro.hardware_lpf = GYRO_HARDWARE_LPF_NORMAL;
+        // gyroSetSampleRate() sets these before initFn.
+        gyro.gyroSampleRateHz = 8000;
+        gyro.accSampleRateHz = 1000;
         ASSERT_TRUE(detectGyroCallbacks(&gyro));
         ASSERT_TRUE(detectAccCallbacks(&acc));
     }
 
     bool is320x() const { return GetParam() == Variant::Dsk320x; }
     bool is32x() const { return GetParam() == Variant::Dsv32x; }
+    // The LSM6DSK320X uses the OIS chain in builds with ENABLE_LSM6DSK320X_OIS_GYRO.
+    bool ois() const { return OIS_BUILD && is320x(); }
 
     void expectSample(const std::array<int16_t, 6>& sample)
     {
@@ -199,8 +256,16 @@ protected:
         }
     }
 
+    void initGyro()
+    {
+        gyro.initFn(&gyro);
+        ASSERT_EQ(-1, failure);
+    }
+
+#ifdef USE_DMA
     void startDma()
     {
+        initGyro();
         gyro.detectedEXTI = 1001;
         ASSERT_FALSE(gyro.readFn(&gyro));
         ASSERT_EQ(GYRO_EXTI_INT_DMA, gyro.gyroModeSPI);
@@ -214,9 +279,10 @@ protected:
         // The command byte is followed by six little-endian sensor words.
         uint8_t *data = gyro.segments[0].u.buffers.rxData;
         data[0] = 0;
-        memcpy(data + 1, nextSample.data(), sizeof(nextSample));
+        fillSensorWords(gyro.segments[0].u.buffers.txData[0], data + 1, nextSample);
         ASSERT_EQ(BUS_READY, gyro.segments[0].callback(gyro.dev.callbackArg));
     }
+#endif // USE_DMA
 };
 
 TEST_P(AccgyroSpiLsm6dsv, DetectsExpectedIdentity)
@@ -293,9 +359,11 @@ TEST_P(AccgyroSpiLsm6dsv, ConfiguresHighAccuracyRatesFiltersAndFullScale)
     gyro.initFn(&gyro);
     ASSERT_EQ(-1, failure);
     EXPECT_EQ(1u, mpuInitCalls);
-    EXPECT_EQ(0x19, registers[CTRL1]); // 1 kHz accel, high accuracy mode
-    EXPECT_EQ(0x1c, registers[CTRL2]); // 8 kHz gyro, high accuracy mode
-    EXPECT_EQ(0x01, registers[HAODR_CFG]);
+    // HAODR: 1 kHz / 8 kHz in high-accuracy mode. OIS: native 960 Hz / 7.68 kHz
+    // in high-performance mode.
+    EXPECT_EQ(ois() ? 0x09 : 0x19, registers[CTRL1]);
+    EXPECT_EQ(ois() ? 0x0c : 0x1c, registers[CTRL2]);
+    EXPECT_EQ(ois() ? 0x00 : 0x01, registers[HAODR_CFG]);
     EXPECT_EQ(0x44, registers[CTRL3]); // Block-data update and address increment
     EXPECT_EQ(is32x() || is320x() ? 0x0c : 0x04, registers[CTRL6]);
     EXPECT_EQ(0x01, registers[CTRL7]); // Gyro LPF1
@@ -320,12 +388,13 @@ TEST_P(AccgyroSpiLsm6dsv, PowersDownBeforeResetAndStartsGyroBeforeAccelerometer)
     EXPECT_GE(writes[reset].atUs - writes[accPowerDown].atUs, 500u);
     EXPECT_GE(writes[reset].atUs - writes[gyroPowerDown].atUs, 500u);
 
-    const size_t gyroStart = findWrite(CTRL2, 0x1c, reset + 1);
-    const size_t accStart = findWrite(CTRL1, 0x19, reset + 1);
+    const uint8_t modeBits = ois() ? 0x00 : 0x10;
+    const size_t gyroStart = findWrite(CTRL2, modeBits | 0x0c, reset + 1);
+    const size_t accStart = findWrite(CTRL1, modeBits | 0x09, reset + 1);
     ASSERT_LT(gyroStart, writes.size());
     ASSERT_LT(accStart, writes.size());
-    const size_t accMode = findWrite(CTRL1, 0x10, reset + 1);
-    const size_t gyroMode = findWrite(CTRL2, 0x10, reset + 1);
+    const size_t accMode = findWrite(CTRL1, modeBits, reset + 1);
+    const size_t gyroMode = findWrite(CTRL2, modeBits, reset + 1);
     ASSERT_LT(accMode, gyroStart);
     ASSERT_LT(gyroMode, gyroStart);
     EXPECT_GE(writes[gyroStart].atUs - writes[accMode].atUs, 500u);
@@ -416,6 +485,7 @@ TEST_P(AccgyroSpiLsm6dsv, InitTakesVariantFromDetection)
     EXPECT_EQ(is32x() ? 1024 : 2048, acc.acc_1G);
 }
 
+#ifdef USE_DMA
 TEST_P(AccgyroSpiLsm6dsv, DmaReadersRejectDataBeforeFirstCompletedTransfer)
 {
     EXPECT_FALSE(acc.readFn(&acc));
@@ -494,7 +564,7 @@ TEST_P(AccgyroSpiLsm6dsv, DmaCompletedSamplesBelongToTheirOwnDevice)
     ASSERT_EQ(GYRO_EXTI_INT_DMA, otherGyro.gyroModeSPI);
 
     const std::array<int16_t, 6> secondSample = {{-55, 66, -77, 88, -99, 111}};
-    memcpy(otherGyro.segments[0].u.buffers.rxData + 1, secondSample.data(), sizeof(secondSample));
+    fillSensorWords(otherGyro.segments[0].u.buffers.txData[0], otherGyro.segments[0].u.buffers.rxData + 1, secondSample);
     ASSERT_EQ(BUS_READY, otherGyro.segments[0].callback(otherGyro.dev.callbackArg));
     ASSERT_TRUE(otherGyro.readFn(&otherGyro));
     ASSERT_TRUE(otherAcc.readFn(&otherAcc));
@@ -505,8 +575,11 @@ TEST_P(AccgyroSpiLsm6dsv, DmaCompletedSamplesBelongToTheirOwnDevice)
     expectSample(firstSample);
 }
 
+#endif // USE_DMA
+
 TEST_P(AccgyroSpiLsm6dsv, BlockingReadsWithoutInterruptsKeepAxisOffsets)
 {
+    initGyro();
     ASSERT_FALSE(gyro.readFn(&gyro));
     ASSERT_EQ(GYRO_EXTI_NO_INT, gyro.gyroModeSPI);
     expectSample(nextSample);
@@ -516,12 +589,198 @@ TEST_P(AccgyroSpiLsm6dsv, BlockingReadsWithoutInterruptsKeepAxisOffsets)
 TEST_P(AccgyroSpiLsm6dsv, BlockingReadsWithInterruptsWithoutDmaKeepAxisOffsets)
 {
     useDma = false;
+    initGyro();
     gyro.detectedEXTI = 1001;
     ASSERT_FALSE(gyro.readFn(&gyro));
     ASSERT_EQ(GYRO_EXTI_INT, gyro.gyroModeSPI);
     expectSample(nextSample);
     EXPECT_EQ(2u, spiWaitCalls);
 }
+
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+TEST_P(AccgyroSpiLsm6dsv, OisChainRunsAtMeasuredNativeRate)
+{
+    if (!ois()) {
+        return;
+    }
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_EQ(1u, mpuInitCalls);
+    EXPECT_EQ(0x01, registers[FUNC_CFG_ACCESS]); // OIS chain controlled from the primary interface
+    EXPECT_EQ(0x06, registers[UI_CTRL1_OIS]);    // OIS gyro and accelerometer on
+    EXPECT_EQ(0x0c, registers[UI_CTRL2_OIS]);    // +/-2000 dps, LPF1 217 Hz
+    EXPECT_EQ(0x03, registers[UI_CTRL3_OIS]);    // +/-16 g, 749 Hz
+    EXPECT_TRUE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(7475u, gyro.gyroSampleRateHz);
+    EXPECT_EQ(934u, gyro.accSampleRateHz);
+    EXPECT_EQ(UI_OUTX_L_G_OIS, gyro.gyroDataReg);
+    EXPECT_EQ(OUTX_L_A, gyro.accDataReg);
+    EXPECT_EQ(OUTX_L_A, gyro.dmaReadRegStart);
+    // Configuration, turn-on time and one 512-sample window (68 ms).
+    EXPECT_LT(simNs, 150e6);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisLpfFollowsHardwareLpf)
+{
+    if (!ois()) {
+        return;
+    }
+    const struct {
+        uint8_t hardwareLpf;
+        uint8_t ctrl2Ois;
+    } cases[] = {
+        { GYRO_HARDWARE_LPF_NORMAL, 0x0c },     // 217 Hz
+        { GYRO_HARDWARE_LPF_OPTION_1, 0x04 },   // 293 Hz
+        { GYRO_HARDWARE_LPF_OPTION_2, 0x1c },   // 476 Hz
+    };
+    for (const auto& c : cases) {
+        gyroConfigMutable()->gyro_hardware_lpf = c.hardwareLpf;
+        gyro.initFn(&gyro);
+        ASSERT_EQ(-1, failure);
+        EXPECT_EQ(c.ctrl2Ois, registers[UI_CTRL2_OIS]);
+    }
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisControlTransferIsVerified)
+{
+    if (!ois()) {
+        return;
+    }
+    droppedWrite = FUNC_CFG_ACCESS;
+    gyro.initFn(&gyro);
+    EXPECT_EQ(FAILURE_GYRO_INIT_FAILED, failure);
+    EXPECT_EQ(0u, mpuInitCalls);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisControlTransferFailureIsRetried)
+{
+    if (!ois()) {
+        return;
+    }
+    droppedWrite = FUNC_CFG_ACCESS;
+    droppedWriteTimes = 1;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_TRUE(gyro.lsm6dsk320xOisChain);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisFallsBackToUiChainWithoutDataReady)
+{
+    if (!ois()) {
+        return;
+    }
+    sensorRunning = false;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_EQ(1u, mpuInitCalls);
+    EXPECT_FALSE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(0x19, registers[CTRL1]);
+    EXPECT_EQ(0x1c, registers[CTRL2]);
+    EXPECT_EQ(0x01, registers[HAODR_CFG]);
+    EXPECT_EQ(8000u, gyro.gyroSampleRateHz);
+    EXPECT_EQ(1000u, gyro.accSampleRateHz);
+    EXPECT_EQ(OUTX_L_G, gyro.gyroDataReg);
+    EXPECT_EQ(OUTX_L_G, gyro.dmaReadRegStart);
+    // A missing data-ready is not measured again.
+    EXPECT_LT(simNs, 100e6);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisFallsBackToUiChainAtRateOutOfRange)
+{
+    if (!ois()) {
+        return;
+    }
+    // A consistent rate out of range is not measured again.
+    sensorOdrHz = 6000.0;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_FALSE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(0x01, registers[HAODR_CFG]);
+    EXPECT_EQ(8000u, gyro.gyroSampleRateHz);
+    // One window (85 ms at 6 kHz), not four.
+    EXPECT_LT(simNs, 200e6);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisStopsImplausibleWindowsEarly)
+{
+    if (!ois()) {
+        return;
+    }
+    // Slow data-ready signals stay below the timeout for each sample, but each
+    // window stops at its first interval.
+    sensorOdrHz = 1100.0;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_FALSE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(8000u, gyro.gyroSampleRateHz);
+    // Four windows of 512 samples at 1.1 kHz would take 1.9 s.
+    EXPECT_LT(simNs, 100e6);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisDelayedClearDiscardsWindow)
+{
+    if (!ois()) {
+        return;
+    }
+    // A delayed clearing read can hide a sample. The window is discarded and
+    // the next window gives the rate.
+    delayedClearAt = 100;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_EQ(-1, delayedClearAt);
+    EXPECT_GT(clearReads, 514u); // one window has 514 clearing reads: the window was measured again
+    EXPECT_TRUE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(7475u, gyro.gyroSampleRateHz);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, OisStalledStatusPollDiscardsWindow)
+{
+    if (!ois()) {
+        return;
+    }
+    // A status poll that an interrupt delays past the wait limit can still
+    // find GDA set. The span check discards the window and the next window
+    // gives the rate.
+    stalledStatusAt = 2000;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_EQ(-1, stalledStatusAt);
+    EXPECT_GT(clearReads, 514u);
+    EXPECT_TRUE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(7475u, gyro.gyroSampleRateHz);
+}
+
+#ifdef USE_DMA
+TEST_P(AccgyroSpiLsm6dsv, OisFallbackRestoresUiChainAndReadLayout)
+{
+    if (!ois()) {
+        return;
+    }
+    sensorRunning = false;
+    oisLayout = false;
+    startDma();
+    EXPECT_FALSE(gyro.lsm6dsk320xOisChain);
+    // The software reset clears the OIS control (DS14623 sections 6.4.1.2 and 9.16).
+    EXPECT_EQ(0x00, registers[FUNC_CFG_ACCESS]);
+    EXPECT_EQ(0x00, registers[UI_CTRL1_OIS]);
+    completeDma();
+    expectSample(nextSample);
+}
+#endif // USE_DMA
+
+TEST_P(AccgyroSpiLsm6dsv, OisRateMeasurementCrossesCycleCounterWrap)
+{
+    if (!ois()) {
+        return;
+    }
+    // The cycle counter wraps 10 ms into the measurement window.
+    simNs = (4294967296.0 * 10) - 60e6;
+    gyro.initFn(&gyro);
+    ASSERT_EQ(-1, failure);
+    EXPECT_TRUE(gyro.lsm6dsk320xOisChain);
+    EXPECT_EQ(7475u, gyro.gyroSampleRateHz);
+}
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
 
 INSTANTIATE_TEST_SUITE_P(Variants, AccgyroSpiLsm6dsv,
     ::testing::ValuesIn(std::vector<Variant>{
@@ -544,8 +803,13 @@ void delay(timeMs_t ms)
 {
     elapsedMs += ms;
     elapsedUs += ms * 1000;
+    simNs += ms * 1e6;
 }
-void delayMicroseconds(timeUs_t us) { elapsedUs += us; }
+void delayMicroseconds(timeUs_t us)
+{
+    elapsedUs += us;
+    simNs += us * 1e3;
+}
 timeMs_t millis(void) { return elapsedMs; }
 void spiSetClkDivisor(const extDevice_t *, uint16_t) {}
 uint16_t spiCalculateDivider(uint32_t) { return 2; }
@@ -586,6 +850,13 @@ void spiWriteReg(const extDevice_t *, uint8_t reg, uint8_t value)
 
 uint8_t spiReadRegMsk(const extDevice_t *, uint8_t reg)
 {
+    if (reg == STATUS_REG) {
+        simNs += 1000;
+        if (stalledStatusAt >= 0 && stalledStatusAt-- == 0) {
+            simNs += 1500000;
+        }
+        return latestSample() > clearedSample ? STATUS_REG_GDA : 0;
+    }
     if (resetPending && reg == CTRL3) {
         ++resetReads;
         if (resetStuck || resetReads <= resetBusyReads || (disconnected && resetReads < 1000)) {
@@ -600,6 +871,27 @@ uint8_t spiReadRegMsk(const extDevice_t *, uint8_t reg)
     return disconnected ? (reg == CTRL3 ? 0 : 0xff) : registers[reg];
 }
 
+// Only a read of the UI gyro output clears the gyro data-available flag.
+void spiReadRegBuf(const extDevice_t *, uint8_t reg, uint8_t *data, uint8_t length)
+{
+    simNs += 2000;
+    if (delayedClearAt >= 0 && delayedClearAt-- == 0) {
+        simNs += 200000;
+    }
+    EXPECT_EQ(OUTX_L_G | 0x80, reg);
+    EXPECT_EQ(6, length);
+    if (reg == (OUTX_L_G | 0x80)) {
+        ++clearReads;
+        clearedSample = latestSample();
+    }
+    memset(data, 0, length);
+}
+
+// 100 cycles per microsecond.
+uint32_t getCycleCounter(void) { return static_cast<uint32_t>(static_cast<uint64_t>(simNs / 10)); }
+uint32_t clockMicrosToCycles(uint32_t micros) { return micros * 100; }
+float clockCyclesToMicrosf(int32_t clockCycles) { return clockCycles / 100.0f; }
+
 void mpuGyroInit(gyroDev_t *) { ++mpuInitCalls; }
 void failureMode(failureMode_e mode) { failure = mode; }
 bool spiUseDMA(const extDevice_t *) { return useDma; }
@@ -608,11 +900,16 @@ void spiWait(const extDevice_t *) { ++spiWaitCalls; }
 void spiSequence(const extDevice_t *, busSegment_t *segments)
 {
     const uint8_t address = segments[0].u.buffers.txData[0] & 0x7f;
-    EXPECT_TRUE(address == OUTX_L_G || address == OUTX_L_A);
     EXPECT_EQ(7, segments[0].len);
     uint8_t *data = segments[0].u.buffers.rxData;
     data[0] = 0;
-    memcpy(data + 1, nextSample.data() + (address == OUTX_L_A ? 3 : 0), 6);
+    if (address == OUTX_L_A) {
+        memcpy(data + 1, nextSample.data() + 3, 6);
+    } else {
+        // The gyro is read from the chain in use.
+        EXPECT_EQ(oisLayout ? UI_OUTX_L_G_OIS : OUTX_L_G, address);
+        memcpy(data + 1, nextSample.data(), 6);
+    }
 }
 
 busStatus_e mpuIntCallback(uintptr_t arg)

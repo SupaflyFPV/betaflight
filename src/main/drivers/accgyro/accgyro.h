@@ -138,6 +138,9 @@ typedef struct gyroDev_s {
     int16_t lsm6dsvDmaSample[2 * XYZ_AXIS_COUNT];
     bool lsm6dsvDmaReady;
 #endif
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+    bool lsm6dsk320xOisChain;       // the gyro is read from the OIS chain at the measured native ODR
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
     volatile bool dataReady;
     bool gyro_high_fsr;
     uint8_t hardware_lpf;

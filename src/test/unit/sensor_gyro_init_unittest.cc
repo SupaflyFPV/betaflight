@@ -38,6 +38,7 @@ extern "C" {
 static uint16_t initializedRates[GYRO_COUNT];
 static float initializedScales[GYRO_COUNT];
 static gyroHardware_e initializedHardware[GYRO_COUNT];
+static bool initializedOisChain[GYRO_COUNT];
 static unsigned initializationCount;
 static unsigned eepromWriteCount;
 
@@ -55,6 +56,7 @@ protected:
             initializedRates[i] = 8000;
             initializedScales[i] = 0.07f;
             initializedHardware[i] = GYRO_LSM6DSV16X;
+            initializedOisChain[i] = false;
         }
     }
 };
@@ -94,6 +96,36 @@ TEST_F(SensorGyroInit, RejectsDifferentSampleRatesEstablishedByInitialization)
     EXPECT_EQ(GYRO_MASK(0), gyroConfig()->gyro_enabled_bitmask);
     EXPECT_EQ(1u, eepromWriteCount);
     EXPECT_EQ(8000, gyro.sampleRateHz);
+}
+
+TEST_F(SensorGyroInit, RejectsLsm6dsk320xOisChainWithMatchingRateAndScale)
+{
+    // An LSM6DSK320X on the OIS chain uses its own clock at a measured ODR.
+    // Equal rounded rates do not make two gyros compatible.
+    initializedRates[0] = 7475;
+    initializedRates[1] = 7475;
+    initializedHardware[1] = GYRO_LSM6DSK320X;
+    initializedOisChain[1] = true;
+
+    EXPECT_TRUE(gyroInit());
+    EXPECT_EQ(GYRO_MASK(0), gyro.gyroEnabledBitmask);
+    EXPECT_EQ(GYRO_MASK(0), gyroConfig()->gyro_enabled_bitmask);
+    EXPECT_EQ(1u, eepromWriteCount);
+    EXPECT_EQ(&gyro.gyroSensor[0].gyroDev, gyroActiveDev());
+}
+
+TEST_F(SensorGyroInit, UsesMeasuredLsm6dsk320xRateForLoopTiming)
+{
+    gyroConfigMutable()->gyro_enabled_bitmask = GYRO_MASK(0);
+    initializedRates[0] = 7475;
+    initializedHardware[0] = GYRO_LSM6DSK320X;
+    initializedOisChain[0] = true;
+
+    EXPECT_TRUE(gyroInit());
+    EXPECT_EQ(7475, gyro.sampleRateHz);
+    gyroSetTargetLooptime(2);
+    EXPECT_EQ(133u, gyro.sampleLooptime);   // 1e6 / 7475 = 133.8 us
+    EXPECT_EQ(267u, gyro.targetLooptime);   // 2e6 / 7475 = 267.6 us
 }
 
 TEST_F(SensorGyroInit, SelectsEnabledSecondSensor)
@@ -145,6 +177,7 @@ static void initializeGyro(gyroDev_t *dev)
             dev->gyroSampleRateHz = initializedRates[i];
             dev->scale = initializedScales[i];
             dev->gyroHardware = initializedHardware[i];
+            dev->lsm6dsk320xOisChain = initializedOisChain[i];
             initializationCount++;
             return;
         }

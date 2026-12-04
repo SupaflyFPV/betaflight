@@ -761,6 +761,18 @@ bool gyroInit(void)
         }
     }
 
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+    // An LSM6DSK320X on the OIS chain uses its own untrimmed clock, so do not
+    // combine it with a different gyro.
+    if (gyro.gyroEnabledBitmask & (gyro.gyroEnabledBitmask - 1)) {
+        for (int i = 0; i < GYRO_COUNT; i++) {
+            if ((gyro.gyroEnabledBitmask & GYRO_MASK(i)) && gyro.gyroSensor[i].gyroDev.lsm6dsk320xOisChain) {
+                gyro_hardware_compatible = false;
+            }
+        }
+    }
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
+
     if (!gyro_hardware_compatible) {
         // If the enabled IMUs are incompatible, use only the first enabled IMU.
         gyro.gyroEnabledBitmask = gyro.gyroEnabledBitmask & -gyro.gyroEnabledBitmask;

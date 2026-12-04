@@ -19,6 +19,7 @@
  * If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -434,10 +435,11 @@
 #define LSM6DSV_STATUS_REG_TIMESTAMP_ENDCOUNT           0x80
 #define LSM6DSV_STATUS_REG_OIS_DRDY                     0x20
 #define LSM6DSV_STATUS_REG_GDA_EIS                      0x10
-#define LSM6DSV_STATUS_REG_AH_QVARDA                    0x80
-#define LSM6DSV_STATUS_REG_TDA                          0x40
-#define LSM6DSV_STATUS_REG_GDA                          0x20
-#define LSM6DSV_STATUS_REG_XLDA                         0x10
+// AH_QVARDA, TDA, GDA and XLDA are bits 3 to 0 (DS13510 Table 79, DS14623 Table 84).
+#define LSM6DSV_STATUS_REG_AH_QVARDA                    0x08
+#define LSM6DSV_STATUS_REG_TDA                          0x04
+#define LSM6DSV_STATUS_REG_GDA                          0x02
+#define LSM6DSV_STATUS_REG_XLDA                         0x01
 
 // RESERVED - 1F
 
@@ -930,6 +932,138 @@ static bool lsm6dsvVariantEnabled(mpuSensor_e sensor)
     }
 }
 
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+// The LSM6DSK320X gyro is read from the OIS chain. This chain has its own LPF1
+// and no UI LPF2 or high-accuracy ODR, so its delay is less than the UI chain.
+// The primary SPI controls and reads the OIS chain (OIS_CTRL_FROM_UI).
+// The OIS data-ready signal is only on INT2, so the UI gyro data-ready on INT1
+// paces the reads. High-accuracy ODR does not apply to the OIS chain. Thus
+// both chains run in high-performance mode at the native ODR, and the loop
+// uses the ODR that lsm6dsk320xMeasureNativeRate() measures.
+// Register values: DS14623 (LSM6DSV320X) sections 9.84 to 9.86. Bench and
+// flight tests on LSM6DSK320X parts confirmed these values.
+
+#define LSM6DSK320X_OIS_G_FS_2000DPS    4   // Table 219
+#define LSM6DSK320X_OIS_XL_BW_749HZ     0   // Table 223
+#define LSM6DSK320X_OIS_XL_FS_16G       3   // Table 222
+
+// OIS LPF1 bandwidth for each gyro_hardware_lpf value (Table 220).
+static uint8_t lsm6dsk320xOisGyroBandwidth(uint8_t hardwareLpf)
+{
+    switch (hardwareLpf) {
+    case GYRO_HARDWARE_LPF_OPTION_1:
+        return 0;   // 293 Hz
+    case GYRO_HARDWARE_LPF_OPTION_2:
+        return 3;   // 476 Hz
+    case GYRO_HARDWARE_LPF_NORMAL:
+    default:
+        return 1;   // 217 Hz
+    }
+}
+
+// The native ODR is the untrimmed 7.68 kHz clock of the sensor. It is
+// different for each part (approximately 7470 Hz on tested parts). The loop
+// period, the PID dT and the filter coefficients must use the real ODR.
+// The driver measures the ODR against the MCU cycle counter. It polls the GDA
+// bit in STATUS_REG and reads the gyro output to clear the bit.
+//
+// GDA is a flag, not a counter, so two samples between clears count as one.
+// To prevent this, each detection has a span: from the start of the last poll
+// that found GDA clear (or from the start of the previous clearing read) to the
+// end of this clearing read. The detection shows that a sample arrived in the
+// span. If the ODR is in the accepted range, a span that is shorter than the
+// shortest period cannot contain a second sample. The spans cover the full
+// window, so no sample is lost. A longer span (for example, from an interrupt)
+// stops the window, and the driver measures again. The wait limit only finds a
+// missing data-ready signal.
+#define LSM6DSK320X_RATE_SAMPLES            512
+#define LSM6DSK320X_RATE_ATTEMPTS           4
+#define LSM6DSK320X_RATE_TURN_ON_MS         50      // gyroscope turn-on time is 40 ms (DS14623 Table 4)
+#define LSM6DSK320X_RATE_WAIT_US            1000    // for each sample (period approximately 130 us)
+#define LSM6DSK320X_RATE_MIN_HZ             7220    // nominal -6 %
+#define LSM6DSK320X_RATE_MAX_HZ             8140    // nominal +6 %
+#define LSM6DSK320X_RATE_MAX_SPAN_US        110     // less than 1 / LSM6DSK320X_RATE_MAX_HZ (122.9 us)
+
+// Waits for the next new gyro sample. *clearStartCycles: in, the start of the
+// previous clearing read; out, the start of this clearing read.
+static bool lsm6dsk320xNextSample(const extDevice_t *dev, uint32_t *clearStartCycles,
+                                  uint32_t *detectedCycles, uint32_t *spanCycles)
+{
+    uint32_t spanStartCycles = *clearStartCycles;
+    const uint32_t startCycles = getCycleCounter();
+    const int32_t limitCycles = clockMicrosToCycles(LSM6DSK320X_RATE_WAIT_US);
+    for (;;) {
+        const uint32_t pollCycles = getCycleCounter();
+        if (spiReadRegMsk(dev, LSM6DSV_STATUS_REG) & LSM6DSV_STATUS_REG_GDA) {
+            break;
+        }
+        spanStartCycles = pollCycles;       // GDA was clear at the start of this poll
+        if (cmpTimeCycles(pollCycles, startCycles) > limitCycles) {
+            return false;
+        }
+    }
+    *detectedCycles = getCycleCounter();
+    *clearStartCycles = *detectedCycles;
+    uint8_t data[6];
+    spiReadRegBuf(dev, LSM6DSV_OUTX_L_G | 0x80, data, sizeof(data));   // clears GDA
+    *spanCycles = cmpTimeCycles(getCycleCounter(), spanStartCycles);
+    return true;
+}
+
+// Measures one window. Returns the ODR, 0 if no sample comes, or -1 if a
+// sample interval or a span is not plausible.
+static float lsm6dsk320xMeasureWindowHz(const extDevice_t *dev)
+{
+    const int32_t minIntervalCycles = clockMicrosToCycles(1000000 / LSM6DSK320X_RATE_MAX_HZ / 2);
+    const int32_t maxIntervalCycles = clockMicrosToCycles(1000000 * 3 / LSM6DSK320X_RATE_MIN_HZ / 2);
+    const uint32_t maxSpanCycles = clockMicrosToCycles(LSM6DSK320X_RATE_MAX_SPAN_US);
+    uint32_t clearStartCycles = getCycleCounter();
+    uint32_t cycles;
+    uint32_t span;
+    // Clear a sample of unknown age, then start the window at a new sample.
+    if (!lsm6dsk320xNextSample(dev, &clearStartCycles, &cycles, &span)) {
+        return 0.0f;
+    }
+    uint32_t firstCycles;
+    if (!lsm6dsk320xNextSample(dev, &clearStartCycles, &firstCycles, &span)) {
+        return 0.0f;
+    }
+    if (span > maxSpanCycles) {
+        return -1.0f;
+    }
+    uint32_t previousCycles = firstCycles;
+    for (int i = 0; i < LSM6DSK320X_RATE_SAMPLES; i++) {
+        if (!lsm6dsk320xNextSample(dev, &clearStartCycles, &cycles, &span)) {
+            return 0.0f;
+        }
+        const int32_t interval = cmpTimeCycles(cycles, previousCycles);
+        if (span > maxSpanCycles || interval < minIntervalCycles || interval > maxIntervalCycles) {
+            return -1.0f;
+        }
+        previousCycles = cycles;
+    }
+    return LSM6DSK320X_RATE_SAMPLES * 1e6f / clockCyclesToMicrosf(cmpTimeCycles(previousCycles, firstCycles));
+}
+
+// Sets the gyro and accelerometer sample rates from the measured native ODR.
+// Returns false if no valid ODR is measured.
+static bool lsm6dsk320xMeasureNativeRate(gyroDev_t *gyro)
+{
+    delay(LSM6DSK320X_RATE_TURN_ON_MS);
+    float measuredHz = -1.0f;
+    // Measure again only if a window is not plausible.
+    for (int attempt = 0; attempt < LSM6DSK320X_RATE_ATTEMPTS && measuredHz < 0.0f; attempt++) {
+        measuredHz = lsm6dsk320xMeasureWindowHz(&gyro->dev);
+    }
+    if (measuredHz < LSM6DSK320X_RATE_MIN_HZ || measuredHz > LSM6DSK320X_RATE_MAX_HZ) {
+        return false;
+    }
+    gyro->gyroSampleRateHz = lrintf(measuredHz);
+    gyro->accSampleRateHz = (gyro->gyroSampleRateHz + 4) / 8;   // accelerometer ODR is gyro ODR / 8
+    return true;
+}
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
+
 static void lsm6dsv16xAccInit(accDev_t *acc)
 {
     if (acc->mpuDetectionResult.sensor == LSM6DSV32X_SPI) {
@@ -958,6 +1092,12 @@ static busStatus_e lsm6dsv16xDmaCallback(uintptr_t arg)
     return mpuIntCallback(arg);
 }
 #endif
+
+// Word offset of the data at register reg in the DMA sample.
+static unsigned lsm6dsvDmaWordOffset(const gyroDev_t *gyro, uint8_t reg)
+{
+    return (reg - gyro->dmaReadRegStart) / sizeof(int16_t);
+}
 
 static bool lsm6dsv16xReadDmaSample(const gyroDev_t *gyro, unsigned offset, int16_t *data)
 {
@@ -992,7 +1132,7 @@ static bool lsm6dsv16xAccReadSPI(accDev_t *acc)
     case GYRO_EXTI_INT:
     case GYRO_EXTI_NO_INT:
     {
-        acc->gyro->dev.txBuf[0] = LSM6DSV_OUTX_L_A | 0x80;
+        acc->gyro->dev.txBuf[0] = acc->gyro->accDataReg | 0x80;
 
         busSegment_t segments[] = {
                 {.u.buffers = {NULL, NULL}, 7, true, NULL},
@@ -1015,7 +1155,7 @@ static bool lsm6dsv16xAccReadSPI(accDev_t *acc)
     }
 
     case GYRO_EXTI_INT_DMA:
-        return lsm6dsv16xReadDmaSample(acc->gyro, XYZ_AXIS_COUNT, acc->ADCRaw);
+        return lsm6dsv16xReadDmaSample(acc->gyro, lsm6dsvDmaWordOffset(acc->gyro, acc->gyro->accDataReg), acc->ADCRaw);
 
     case GYRO_EXTI_INIT:
     default:
@@ -1085,7 +1225,7 @@ static bool lsm6dsvReset(const extDevice_t *dev, uint8_t whoAmI)
     return false;
 }
 
-static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x)
+static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x, bool ois)
 {
     // Set default LPF1 filter bandwidth to be as close as possible to MPU6000's 250Hz cutoff.
     static const uint8_t lpf1BandwidthOptions[GYRO_HARDWARE_LPF_COUNT] = {
@@ -1101,9 +1241,15 @@ static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x)
         return false;
     }
 
-    const uint8_t accelMode = LSM6DSV_ENCODE_BITS(LSM6DSV_CTRL1_OP_MODE_XL_HIGH_ACCURACY,
+    // High-accuracy ODR (HAODR) mode 1 gives exact 8 kHz / 1 kHz rates from the
+    // sensor's native 7.68 kHz / 960 Hz. It does not cover the OIS chain, which
+    // runs both sensors in high-performance mode at the native rates.
+    const uint8_t accelOpMode = ois ? LSM6DSV_CTRL1_OP_MODE_XL_HIGH_PERF : LSM6DSV_CTRL1_OP_MODE_XL_HIGH_ACCURACY;
+    const uint8_t gyroOpMode = ois ? LSM6DSV_CTRL2_OP_MODE_G_HIGH_PERF : LSM6DSV_CTRL2_OP_MODE_G_HIGH_ACCURACY;
+    const uint8_t haodrSel = ois ? LSM6DSV_HAODR_MODE0 : LSM6DSV_HAODR_MODE1;
+    const uint8_t accelMode = LSM6DSV_ENCODE_BITS(accelOpMode,
         LSM6DSV_CTRL1_OP_MODE_XL_MASK, LSM6DSV_CTRL1_OP_MODE_XL_SHIFT);
-    const uint8_t gyroMode = LSM6DSV_ENCODE_BITS(LSM6DSV_CTRL2_OP_MODE_G_HIGH_ACCURACY,
+    const uint8_t gyroMode = LSM6DSV_ENCODE_BITS(gyroOpMode,
         LSM6DSV_CTRL2_OP_MODE_G_MASK, LSM6DSV_CTRL2_OP_MODE_G_SHIFT);
     const struct {
         uint8_t reg;
@@ -1112,7 +1258,7 @@ static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x)
         // Autoincrement block reads and hold each output word until both bytes are read.
         { LSM6DSV_CTRL3, LSM6DSV_CTRL3_IF_INC | LSM6DSV_CTRL3_BDU },
         // Configure HAODR mode on both sensors while both remain powered down.
-        { LSM6DSV_HAODR_CFG, LSM6DSV_ENCODE_BITS(LSM6DSV_HAODR_MODE1,
+        { LSM6DSV_HAODR_CFG, LSM6DSV_ENCODE_BITS(haodrSel,
             LSM6DSV_HAODR_CFG_HAODR_SEL_MASK, LSM6DSV_HAODR_CFG_HAODR_SEL_SHIFT) },
         { LSM6DSV_CTRL1, accelMode },
         { LSM6DSV_CTRL2, gyroMode },
@@ -1143,8 +1289,33 @@ static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x)
         }
     }
 
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+    if (ois) {
+        // Configure the OIS chain while the sensors are powered down: gyro
+        // +/-2000 dps and LPF1 from gyro_hardware_lpf, accelerometer +/-16 g
+        // and 749 Hz, both OIS channels on. The UI_CTRLx_OIS registers are
+        // writable only after OIS_CTRL_FROM_UI is set (DS14623 section 9.84).
+        if (!lsm6dsvWriteRegVerified(dev, LSM6DSV_FUNC_CFG_ACCESS, LSM6DSV_EMB_FUNC_REG_ACCESS_OIS_CTRL_FROM_UI) ||
+            !lsm6dsvWriteRegVerified(dev, LSM6DSV_UI_CTRL2_OIS,
+                LSM6DSV_ENCODE_BITS(lsm6dsk320xOisGyroBandwidth(gyroConfig()->gyro_hardware_lpf),
+                    LSM6DSV_UI_CTRL2_OIS_LPF1_G_OIS_BW_MASK, LSM6DSV_UI_CTRL2_OIS_LPF1_G_OIS_BW_SHIFT) |
+                LSM6DSV_ENCODE_BITS(LSM6DSK320X_OIS_G_FS_2000DPS,
+                    LSM6DSV_UI_CTRL2_OIS_FS_G_OIS_MASK, LSM6DSV_UI_CTRL2_OIS_FS_G_OIS_SHIFT)) ||
+            !lsm6dsvWriteRegVerified(dev, LSM6DSV_UI_CTRL3_OIS,
+                LSM6DSV_ENCODE_BITS(LSM6DSK320X_OIS_XL_BW_749HZ,
+                    LSM6DSV_UI_CTRL3_OIS_LPF_XL_OIS_BW_MASK, LSM6DSV_UI_CTRL3_OIS_LPF_XL_OIS_BW_SHIFT) |
+                LSM6DSV_ENCODE_BITS(LSM6DSK320X_OIS_XL_FS_16G,
+                    LSM6DSV_UI_CTRL3_OIS_FS_XL_OIS_MASK, LSM6DSV_UI_CTRL3_OIS_FS_XL_OIS_SHIFT)) ||
+            !lsm6dsvWriteRegVerified(dev, LSM6DSV_UI_CTRL1_OIS,
+                LSM6DSV_UI_CTRL1_OIS_OIS_G_EN | LSM6DSV_UI_CTRL1_OIS_OIS_XL_EN)) {
+            return false;
+        }
+    }
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
+
     // Allow HAODR power-down to settle, then start the gyro before the accelerometer.
-    // Retain OP_MODE bits when setting ODR, otherwise the rates become 7.68 kHz / 960 Hz.
+    // Retain OP_MODE bits when setting ODR: with high-accuracy mode the rates are
+    // 8 kHz / 1 kHz, in high-performance mode they are 7.68 kHz / 960 Hz.
     delayMicroseconds(500);
     return lsm6dsvWriteRegVerified(dev, LSM6DSV_CTRL2, gyroMode |
             LSM6DSV_ENCODE_BITS(LSM6DSV_CTRL2_ODR_G_8000HZ,
@@ -1160,9 +1331,10 @@ static void lsm6dsvGyroInit(gyroDev_t *gyro, uint8_t whoAmI)
     spiSetClkDivisor(dev, spiCalculateDivider(LSM6DSV16X_MAX_SPI_CLK_HZ));
 
     const bool is32x = gyro->mpuDetectionResult.sensor == LSM6DSV32X_SPI;
+    bool ois = ENABLE_LSM6DSK320X_OIS_GYRO && gyro->mpuDetectionResult.sensor == LSM6DSK320X_SPI;
     bool configured = false;
     for (unsigned attempt = 0; attempt < LSM6DSV_INIT_ATTEMPTS && !configured; attempt++) {
-        configured = lsm6dsvConfigure(dev, whoAmI, is32x);
+        configured = lsm6dsvConfigure(dev, whoAmI, is32x, ois);
     }
     if (!configured) {
         failureMode(FAILURE_GYRO_INIT_FAILED);
@@ -1171,7 +1343,32 @@ static void lsm6dsvGyroInit(gyroDev_t *gyro, uint8_t whoAmI)
 
     // Datasheet G_So: 70 mdps/LSB at +/-2000 dps, 140 mdps/LSB at +/-4000 dps.
     gyro->scale = is32x ? 0.140f : 0.070f;
+#if ENABLE_LSM6DSK320X_OIS_GYRO
+    // The gyro init code reads gyroSampleRateHz after initFn to set the loop timing.
+    if (ois && !lsm6dsk320xMeasureNativeRate(gyro)) {
+        // Do not use an estimated ODR. Use the UI chain at the exact HAODR 8 kHz.
+        // The software reset in lsm6dsvConfigure() clears OIS_CTRL_FROM_UI and
+        // the OIS control registers (DS14623 sections 6.4.1.2 and 9.16).
+        ois = false;
+        configured = false;
+        for (unsigned attempt = 0; attempt < LSM6DSV_INIT_ATTEMPTS && !configured; attempt++) {
+            configured = lsm6dsvConfigure(dev, whoAmI, is32x, false);
+        }
+        if (!configured) {
+            failureMode(FAILURE_GYRO_INIT_FAILED);
+            return;
+        }
+    }
+    gyro->lsm6dsk320xOisChain = ois;
+#endif // ENABLE_LSM6DSK320X_OIS_GYRO
     mpuGyroInit(gyro);
+
+    // The DMA read starts at the lower register address: the UI gyro (22h),
+    // then the accelerometer (28h). With the OIS chain: the accelerometer
+    // (28h), then the OIS gyro (2Eh).
+    gyro->accDataReg = LSM6DSV_OUTX_L_A;
+    gyro->gyroDataReg = ois ? LSM6DSV_UI_OUTX_L_G_OIS_EIS : LSM6DSV_OUTX_L_G;
+    gyro->dmaReadRegStart = MIN(gyro->accDataReg, gyro->gyroDataReg);
 }
 
 static void lsm6dsk320xGyroInit(gyroDev_t *gyro)
@@ -1203,8 +1400,8 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
 #ifdef USE_DMA
             if (spiUseDMA(&gyro->dev)) {
                 gyro->dev.callbackArg = (uintptr_t)gyro;
-                gyro->dev.txBuf[0] = LSM6DSV_OUTX_L_G | 0x80;
-                // Read three words of gyro data followed by three words of acc data.
+                // Read three words of gyro data and three words of acc data.
+                gyro->dev.txBuf[0] = gyro->dmaReadRegStart | 0x80;
                 gyro->segments[0].len = sizeof(uint8_t) + 6 * sizeof(int16_t);
                 gyro->segments[0].callback = lsm6dsv16xDmaCallback;
                 gyro->segments[0].u.buffers.txData = gyro->dev.txBuf;
@@ -1227,7 +1424,7 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
     case GYRO_EXTI_INT:
     case GYRO_EXTI_NO_INT:
     {
-        gyro->dev.txBuf[0] = LSM6DSV_OUTX_L_G | 0x80;
+        gyro->dev.txBuf[0] = gyro->gyroDataReg | 0x80;
 
         busSegment_t segments[] = {
                 {.u.buffers = {NULL, NULL}, 7, true, NULL},
@@ -1248,7 +1445,7 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
     }
 
     case GYRO_EXTI_INT_DMA:
-        return lsm6dsv16xReadDmaSample(gyro, 0, gyro->gyroADCRaw);
+        return lsm6dsv16xReadDmaSample(gyro, lsm6dsvDmaWordOffset(gyro, gyro->gyroDataReg), gyro->gyroADCRaw);
 
     default:
         break;
